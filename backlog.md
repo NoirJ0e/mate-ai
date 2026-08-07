@@ -11,11 +11,15 @@
 - [x] API 重试（429/5xx 指数退避）、工具输出 30KB 截断
 - [x] token 统计（turn 新增 / session 总计）
 - [x] `MATE_THINKING_EFFORT`（openai reasoning.effort / anthropic thinking budget）
+- [x] context persistent：会话存盘 `~/.mate/session.json`（原子写），重启自动恢复；REPL 新增 `/new` `/tokens`
 
 ## M2 — 单 Agent loop 打磨（当前）
 
 - [ ] Streaming 输出（现在长回答要干等）
-- [ ] 历史压缩/裁剪 —— 现在全量重发，token 线性涨【Context Engineering】
+- [ ] 历史压缩/裁剪 —— 本地 summary + 滑动窗口，payload 级增量（真正不再全量重发）【Context Engineering】
+  - 2025-08-08 调查：`previous_response_id` 在 deepseek /responses 上**不可用**（只带上一响应输出，3 步链丢首条上下文）→ 弃用
+  - 成本侧已由 provider 兜底：deepseek prompt cache 前缀式、对增长会话生效（实测第 2 轮起 ~93% input 走缓存），全量重发只按尾部付费
+  - anthropic 侧等价物（cache_control）未实现
 - [ ] Prompt caching（Anthropic cache_control，省最大头的重复 input）
 - [ ] System prompt 工程（现在只有两句话）
 - [ ] 工具重试语义：is_error 之后模型自愈 vs harness 自动重试【工具定义】
@@ -28,7 +32,7 @@
 - [ ] loop 拆进常驻 daemon，UI 关闭不中断任务
 - [ ] 协议：JSON-RPC over unix socket（不自造协议）
 - [ ] 第一个客户端：TUI（现有 REPL 改造）
-- [ ] session 持久化（daemon 重启恢复对话）
+- [x] session 持久化（REPL 层已完成；daemon 层待做）
 
 ## M4 — 后台能力
 

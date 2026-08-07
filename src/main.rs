@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use rustyline::{DefaultEditor, error::ReadlineError};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_TOOL_OUTPUT: usize = 30_000;
 
@@ -12,6 +13,15 @@ You can read/write files and run shell commands. Use tools when needed and repor
 enum Provider {
     Anthropic,
     OpenAI, // OpenAI-compatible, Responses API
+}
+
+impl Provider {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAI => "openai",
+        }
+    }
 }
 
 /// `MATE_THINKING_EFFORT` — low | medium | high (optional).
@@ -175,6 +185,74 @@ fn load_dotenv() {
     }
 }
 
+// ---- session persistence -------------------------------------------------
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Session data persisted to disk so a restart can restore the conversation.
+/// `messages` is kept in the active provider's native format (no cross-provider
+/// switching mid-session), so the file also records which provider/model it
+/// belongs to; a mismatch means "start fresh".
+struct SessionFile {
+    messages: Vec<Value>,
+    session_tokens: u64,
+    created_at: u64,
+}
+
+fn data_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".mate")
+}
+
+fn session_path() -> PathBuf {
+    data_dir().join("session.json")
+}
+
+fn save_session_at(path: &Path, provider: &str, model: &str, sf: &SessionFile) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let data = json!({
+        "provider": provider,
+        "model": model,
+        "created_at": sf.created_at,
+        "updated_at": unix_now(),
+        "session_tokens": sf.session_tokens,
+        "messages": sf.messages,
+    });
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&data)?)?;
+    std::fs::rename(&tmp, path)?; // atomic-ish; a crash leaves at most a stale tmp
+    Ok(())
+}
+
+fn save_session(provider: &str, model: &str, sf: &SessionFile) -> Result<()> {
+    save_session_at(&session_path(), provider, model, sf)
+}
+
+fn load_session_at(path: &Path, provider: &str, model: &str) -> Result<Option<SessionFile>> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Ok(None) };
+    let v: Value = serde_json::from_str(&text)?;
+    if v["provider"] != provider || v["model"] != model {
+        return Ok(None); // different provider/model: start fresh
+    }
+    Ok(Some(SessionFile {
+        messages: v["messages"].as_array().cloned().unwrap_or_default(),
+        session_tokens: v["session_tokens"].as_u64().unwrap_or(0),
+        created_at: v["created_at"].as_u64().unwrap_or_else(unix_now),
+    }))
+}
+
+fn load_session(provider: &str, model: &str) -> Result<Option<SessionFile>> {
+    load_session_at(&session_path(), provider, model)
+}
+
+// ---- backend ---------------------------------------------------------------
+
 struct Backend {
     provider: Provider,
     http: reqwest::Client,
@@ -219,43 +297,48 @@ impl Backend {
         })
     }
 
-    fn request_body(&self, history: &[Value]) -> Value {
-        let mut body = match self.provider {
-            Provider::Anthropic => json!({
-                "model": self.model,
-                "max_tokens": 8192,
-                "system": SYSTEM_PROMPT,
-                "tools": tool_defs(self.provider),
-                "messages": history,
-            }),
-            Provider::OpenAI => json!({
-                "model": self.model,
-                "max_output_tokens": 8192,
-                "instructions": SYSTEM_PROMPT,
-                "tools": tool_defs(self.provider),
-                "input": history,
-            }),
-        };
+    fn anthropic_body(&self, messages: &[Value]) -> Value {
+        let mut body = json!({
+            "model": self.model,
+            "max_tokens": 8192,
+            "system": SYSTEM_PROMPT,
+            "tools": tool_defs(self.provider),
+            "messages": messages,
+        });
         if let Some(t) = self.thinking {
-            match self.provider {
-                Provider::Anthropic => {
-                    // extended thinking requires max_tokens > budget_tokens
-                    body["max_tokens"] = json!(16384);
-                    body["thinking"] = json!({
-                        "type": "enabled",
-                        "budget_tokens": t.anthropic_budget(),
-                    });
-                }
-                Provider::OpenAI => {
-                    body["reasoning"] = json!({ "effort": t.as_str() });
-                }
-            }
+            // extended thinking requires max_tokens > budget_tokens
+            body["max_tokens"] = json!(16384);
+            body["thinking"] = json!({
+                "type": "enabled",
+                "budget_tokens": t.anthropic_budget(),
+            });
         }
         body
     }
 
-    async fn call(&self, history: &[Value]) -> Result<Value> {
-        let body = self.request_body(history);
+    fn openai_body(&self, input: &[Value]) -> Value {
+        let mut body = json!({
+            "model": self.model,
+            "max_output_tokens": 8192,
+            "instructions": SYSTEM_PROMPT,
+            "tools": tool_defs(self.provider),
+            "input": input,
+        });
+        if let Some(t) = self.thinking {
+            body["reasoning"] = json!({ "effort": t.as_str() });
+        }
+        body
+    }
+
+    async fn call_anthropic(&self, messages: &[Value]) -> Result<Value> {
+        self.post_json(self.anthropic_body(messages)).await
+    }
+
+    async fn call_openai(&self, input: &[Value]) -> Result<Value> {
+        self.post_json(self.openai_body(input)).await
+    }
+
+    async fn post_json(&self, body: Value) -> Result<Value> {
         let mut delay = Duration::from_secs(1);
         for attempt in 0..4 {
             let req = self.http.post(&self.url).json(&body);
@@ -297,16 +380,43 @@ async fn main() -> Result<()> {
     let mut rl = DefaultEditor::new()?;
     let _ = rl.load_history(HISTORY); // best-effort; first run has no file yet
 
-    println!("mate v0.1 — {} (ctrl-d to quit)", backend.model);
+    println!("mate v0.2 — {} (ctrl-d to quit, /help)", backend.model);
     let result = run_session(&backend, &mut rl).await;
     let _ = rl.save_history(HISTORY); // best-effort; never fails a session
     result
 }
 
+/// Incremental sending — status:
+///
+/// We tested `previous_response_id` against this project's provider
+/// (deepseek /responses): the continuation only carries the *previous
+/// response's output*, NOT the full conversation (a 3-step chain lost the
+/// first message's content). So true wire-level deltas would silently drop
+/// context — NOT usable. Do not re-add without proving full-context
+/// continuation on the target provider.
+///
+/// Cost side is already handled by the provider: deepseek's prompt cache is
+/// prefix-based and works on growing conversations (measured ~93% of input
+/// tokens served from cache on turn 2+), so a full replay only pays for the
+/// appended tail. Anthropic's equivalent (cache_control) is backlogged.
 async fn run_session(backend: &Backend, rl: &mut DefaultEditor) -> Result<()> {
-    // history is stored in the active provider's native format — no cross-provider switching mid-session
+    let provider_str = backend.provider.as_str();
+
+    // restore persisted session (best-effort; provider/model mismatch -> fresh)
+    let mut created_at = unix_now();
     let mut messages: Vec<Value> = Vec::new();
     let mut session_tokens: u64 = 0;
+    if let Some(restored) = load_session(provider_str, &backend.model)? {
+        messages = restored.messages;
+        session_tokens = restored.session_tokens;
+        created_at = restored.created_at;
+        println!(
+            "[session] restored {} messages, {} tokens",
+            messages.len(),
+            session_tokens
+        );
+    }
+
     loop {
         let line = match rl.readline("> ") {
             Ok(line) => line,
@@ -317,16 +427,49 @@ async fn run_session(backend: &Backend, rl: &mut DefaultEditor) -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
+        if line.starts_with('/') {
+            match line.trim() {
+                "/new" => {
+                    messages.clear();
+                    session_tokens = 0;
+                    created_at = unix_now();
+                    println!("[session] cleared");
+                    let _ = save_session(provider_str, &backend.model, &SessionFile {
+                        messages: messages.clone(),
+                        session_tokens,
+                        created_at,
+                    });
+                }
+                "/tokens" => println!("[tokens] session {session_tokens}"),
+                "/help" => println!("commands: /new  /tokens  /help   (ctrl-d quits)"),
+                other => println!("unknown command: {other}  (try /help)"),
+            }
+            continue;
+        }
         let _ = rl.add_history_entry(line.as_str());
-        messages.push(json!({ "role": "user", "content": line }));
+
+        // user turn — OpenAI uses the Responses-API item shape; Anthropic keeps
+        // plain role/content strings. Both are the provider's native format.
+        let user_item = match backend.provider {
+            Provider::Anthropic => json!({ "role": "user", "content": line }),
+            Provider::OpenAI => json!({
+                "type": "message",
+                "role": "user",
+                "content": [ { "type": "input_text", "text": line } ],
+            }),
+        };
+        messages.push(user_item.clone());
 
         // ReAct loop: keep calling until the model stops asking for tools
         let mut turn_tokens: u64 = 0;
         loop {
-            let resp = backend.call(&messages).await?;
+            let resp = match backend.provider {
+                Provider::Anthropic => backend.call_anthropic(&messages).await?,
+                Provider::OpenAI => backend.call_openai(&messages).await?,
+            };
             turn_tokens += usage_tokens(&resp);
-            let mut tool_results: Vec<Value> = Vec::new();
 
+            let mut tool_results: Vec<Value> = Vec::new();
             match backend.provider {
                 Provider::Anthropic => {
                     let content = resp["content"].clone();
@@ -389,6 +532,15 @@ async fn run_session(backend: &Backend, rl: &mut DefaultEditor) -> Result<()> {
         }
         session_tokens += turn_tokens;
         eprintln!("[tokens] turn +{turn_tokens} | session {session_tokens}");
+
+        // persist after each completed turn (crash-safe)
+        if let Err(e) = save_session(provider_str, &backend.model, &SessionFile {
+            messages: messages.clone(),
+            session_tokens,
+            created_at,
+        }) {
+            eprintln!("[session] save failed: {e:#}");
+        }
     }
     Ok(())
 }
@@ -431,14 +583,14 @@ mod tests {
     fn thinking_effort_request_body() {
         // OpenAI: reasoning.effort
         let b = test_backend(Provider::OpenAI, Some(ThinkingEffort::High));
-        let body = b.request_body(&[]);
+        let body = b.openai_body(&[]);
         assert_eq!(body["reasoning"]["effort"], "high");
         assert!(body.get("thinking").is_none());
         assert!(body["input"].is_array());
 
         // Anthropic: thinking budget, max_tokens bumped above budget
         let b = test_backend(Provider::Anthropic, Some(ThinkingEffort::Low));
-        let body = b.request_body(&[]);
+        let body = b.anthropic_body(&[]);
         assert_eq!(body["thinking"]["type"], "enabled");
         assert_eq!(body["thinking"]["budget_tokens"], 2048);
         assert!(body["max_tokens"].as_u64().unwrap() > 2048);
@@ -447,7 +599,10 @@ mod tests {
         // no effort configured: no reasoning/thinking keys at all
         for provider in [Provider::OpenAI, Provider::Anthropic] {
             let b = test_backend(provider, None);
-            let body = b.request_body(&[]);
+            let body = match provider {
+                Provider::OpenAI => b.openai_body(&[]),
+                Provider::Anthropic => b.anthropic_body(&[]),
+            };
             assert!(body.get("reasoning").is_none());
             assert!(body.get("thinking").is_none());
         }
@@ -460,5 +615,33 @@ mod tests {
         assert_eq!(ThinkingEffort::parse(Some("medium")).unwrap(), Some(ThinkingEffort::Medium));
         assert_eq!(ThinkingEffort::parse(Some("high")).unwrap(), Some(ThinkingEffort::High));
         assert!(ThinkingEffort::parse(Some("ultra")).is_err());
+    }
+
+    #[test]
+    fn session_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("mate_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+
+        let sf = SessionFile {
+            messages: vec![json!({"role": "user", "content": "hi"})],
+            session_tokens: 42,
+            created_at: 7,
+        };
+        save_session_at(&path, "openai", "m", &sf).unwrap();
+        assert!(path.exists());
+
+        let loaded = load_session_at(&path, "openai", "m").unwrap().expect("restored");
+        assert_eq!(loaded.session_tokens, 42);
+        assert_eq!(loaded.created_at, 7);
+        assert_eq!(loaded.messages.len(), 1);
+
+        // provider/model mismatch -> fresh session
+        assert!(load_session_at(&path, "anthropic", "m").unwrap().is_none());
+        assert!(load_session_at(&path, "openai", "other").unwrap().is_none());
+        // missing file -> fresh session
+        assert!(load_session_at(&dir.join("nope.json"), "openai", "m").unwrap().is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
