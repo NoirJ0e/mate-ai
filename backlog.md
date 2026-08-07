@@ -11,7 +11,8 @@
 - [x] API 重试（429/5xx 指数退避）、工具输出 30KB 截断
 - [x] token 统计（turn 新增 / session 总计）
 - [x] `MATE_THINKING_EFFORT`（openai reasoning.effort / anthropic thinking budget）
-- [x] context persistent v3：`~/.mate/sessions/<uuid>/`（`session.json` 元数据 + `conversation.json` 消息，原子写），无 `current` 指针——恢复=取最新 updated_at 且 provider/model 匹配的会话；`/new` 开新会话
+- [x] context persistent v3：`~/.mate/sessions/<uuid>/`（`session.json` 元数据 + `conversation.json` 消息，原子写），无 `current` 指针；恢复=取最新 updated_at 且 provider/model 匹配的会话
+- [x] 恢复语义：默认启动=新会话；`mate -c` 续接最近会话（无则提示并新建）；`/new` 开新会话
 - [x] Streaming（SSE）：OpenAI/deepseek 已验证（`output_text.delta` / `reasoning_text.delta` / `completed`），Anthropic 按文档实现未实测（事件名见代码注释）；`MATE_STREAM=0` 可关
 - [x] thinking 内容输出：reasoning/thinking 走 stderr 实时流式打印，最终答案走 stdout
 
@@ -33,6 +34,7 @@
 
 ## M3 — Daemon + 协议
 
+- [ ] `mate -r` resume picker：列出历史会话（按时间/内容搜索，stretch goal）【CLI】
 - [ ] loop 拆进常驻 daemon，UI 关闭不中断任务
 - [ ] 协议：JSON-RPC over unix socket（不自造协议）
 - [ ] 第一个客户端：TUI（现有 REPL 改造）

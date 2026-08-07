@@ -791,6 +791,29 @@ async fn main() -> Result<()> {
     let backend = Backend::from_env()?;
     const HISTORY: &str = ".mate_history";
 
+    // CLI: by default start a fresh session; `-c` resumes the most recent one.
+    // `-r` (resume picker) is a stretch goal — currently falls back to -c.
+    let mut resume = false;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "-c" | "--continue" => resume = true,
+            "-r" | "--resume" => {
+                eprintln!("[mate] resume picker not implemented yet (stretch goal); continuing most recent session");
+                resume = true;
+            }
+            "-h" | "--help" => {
+                println!(
+                    "mate — personal agent\n\nusage: mate [-c] [-r] [-h]\n  -c, --continue   resume the most recent session\n  -r, --resume      resume picker (stretch goal, not implemented)\n  -h, --help        this help\n\n(default: start a fresh session; in-REPL: /new /tokens /help)"
+                );
+                return Ok(());
+            }
+            other => {
+                eprintln!("unknown argument: {other} (try mate -h)");
+                std::process::exit(2);
+            }
+        }
+    }
+
     // rustyline: raw-mode line editor. Each keystroke fully redraws the line
     // from the in-memory buffer, so deleting CJK/wide chars leaves no terminal
     // artifacts (the old canonical-mode line was erased by the tty, which
@@ -799,7 +822,7 @@ async fn main() -> Result<()> {
     let _ = rl.load_history(HISTORY); // best-effort; first run has no file yet
 
     println!("mate v0.4 — {} (ctrl-d to quit, /help)", backend.model);
-    let result = run_session(&backend, &mut rl).await;
+    let result = run_session(&backend, &mut rl, resume).await;
     let _ = rl.save_history(HISTORY); // best-effort; never fails a session
     result
 }
@@ -818,26 +841,34 @@ async fn main() -> Result<()> {
 /// prefix-based and works on growing conversations (measured ~93% of input
 /// tokens served from cache on turn 2+), so a full replay only pays for the
 /// appended tail. Anthropic's equivalent (cache_control) is backlogged.
-async fn run_session(backend: &Backend, rl: &mut DefaultEditor) -> Result<()> {
+async fn run_session(backend: &Backend, rl: &mut DefaultEditor, resume: bool) -> Result<()> {
     let provider_str = backend.provider.as_str();
     let store = SessionStore::default();
 
-    // resume the most recently updated matching session; otherwise start fresh
-    let mut session = match store.load(provider_str, &backend.model)? {
-        Some(sf) => {
-            println!(
-                "[session] resumed {} — {} messages, {} tokens",
-                sf.uuid,
-                sf.messages.len(),
-                sf.session_tokens
-            );
-            sf
+    // `resume` (mate -c): pick up the most recently updated session matching
+    // this provider/model. Otherwise always start a fresh session.
+    let mut session = if resume {
+        match store.load(provider_str, &backend.model)? {
+            Some(sf) => {
+                println!(
+                    "[session] resumed {} — {} messages, {} tokens",
+                    sf.uuid,
+                    sf.messages.len(),
+                    sf.session_tokens
+                );
+                sf
+            }
+            None => {
+                eprintln!("[session] nothing to resume");
+                let sf = store.create(provider_str, &backend.model)?;
+                println!("[session] new {}", sf.uuid);
+                sf
+            }
         }
-        None => {
-            let sf = store.create(provider_str, &backend.model)?;
-            println!("[session] new {}", sf.uuid);
-            sf
-        }
+    } else {
+        let sf = store.create(provider_str, &backend.model)?;
+        println!("[session] new {}", sf.uuid);
+        sf
     };
 
     loop {
