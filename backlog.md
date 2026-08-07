@@ -11,17 +11,20 @@
 - [x] API 重试（429/5xx 指数退避）、工具输出 30KB 截断
 - [x] token 统计（turn 新增 / session 总计）
 - [x] `MATE_THINKING_EFFORT`（openai reasoning.effort / anthropic thinking budget）
-- [x] context persistent v2：`~/.mate/sessions/<uuid>/`（`session.json` 元数据 + `conversation.json` 消息，原子写）+ `sessions/current` 指针；重启恢复；`/new` 开新会话；REPL `/new` `/tokens`
+- [x] context persistent v3：`~/.mate/sessions/<uuid>/`（`session.json` 元数据 + `conversation.json` 消息，原子写），无 `current` 指针——恢复=取最新 updated_at 且 provider/model 匹配的会话；`/new` 开新会话
+- [x] Streaming（SSE）：OpenAI/deepseek 已验证（`output_text.delta` / `reasoning_text.delta` / `completed`），Anthropic 按文档实现未实测（事件名见代码注释）；`MATE_STREAM=0` 可关
+- [x] thinking 内容输出：reasoning/thinking 走 stderr 实时流式打印，最终答案走 stdout
 
 ## M2 — 单 Agent loop 打磨（当前）
 
-- [ ] Streaming 输出（现在长回答要干等）
+- [x] Streaming 输出（openai 已验证；anthropic 未实测，需在真实 anthropic 上验证一次）
 - [ ] 长会话策略【Context Engineering】【sliding window 已否决：静默失忆不可接受】
   - 保持全量上下文，成本靠 provider prompt cache（deepseek 实测 ~93% 命中，全量重发只按尾部付费）
   - 若要压缩：必须显式、可回溯（旧消息归档成 summary 且用户可回看原文），绝不静默丢
   - 2025-08-08 调查：`previous_response_id` 在 deepseek /responses 上**不可用**（只带上一响应输出，3 步链丢首条上下文）→ 弃用
   - anthropic 侧等价物（cache_control）未实现
 - [ ] Prompt caching（Anthropic cache_control，省最大头的重复 input）
+  - 顺带验证：Anthropic 流式事件名假设（thinking_delta / signature_delta / input_json_delta）需实测
 - [ ] System prompt 工程（现在只有两句话）
 - [ ] 工具重试语义：is_error 之后模型自愈 vs harness 自动重试【工具定义】
 - [ ] 自举实验：让 Mate 给自己加一个新工具，记录成功率

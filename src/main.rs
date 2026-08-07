@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use rustyline::{DefaultEditor, error::ReadlineError};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio_stream::StreamExt;
 use uuid::Uuid;
 
 const MAX_TOOL_OUTPUT: usize = 30_000;
@@ -193,14 +195,14 @@ fn load_dotenv() {
 //
 //   ~/.mate/
 //     sessions/
-//       current                 # pointer file: uuid of the active session
 //       <uuid>/
 //         session.json          # metadata: provider/model/timestamps/tokens
 //         conversation.json     # messages, provider-native format
 //         (future) memory.md, artifacts/, logs/, ...
 //
-// A session is resumed only if its provider/model match the running backend;
-// otherwise a fresh one is created and becomes current.
+// There is no "current" pointer: the active session is simply the one with the
+// newest `updated_at` that matches the running provider/model. A session is
+// resumed only if its provider/model match; otherwise a fresh one is created.
 
 struct SessionFile {
     uuid: String,
@@ -216,7 +218,7 @@ struct SessionStore {
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
@@ -240,9 +242,6 @@ impl SessionStore {
     fn sessions_dir(&self) -> PathBuf {
         self.root.join("sessions")
     }
-    fn current_pointer(&self) -> PathBuf {
-        self.sessions_dir().join("current")
-    }
     fn session_dir(&self, uuid: &str) -> PathBuf {
         self.sessions_dir().join(uuid)
     }
@@ -251,13 +250,6 @@ impl SessionStore {
     }
     fn conversation_path(&self, uuid: &str) -> PathBuf {
         self.session_dir(uuid).join("conversation.json")
-    }
-
-    fn write_current(&self, uuid: &str) -> Result<()> {
-        let p = self.current_pointer();
-        std::fs::create_dir_all(p.parent().unwrap_or_else(|| Path::new(".")))?;
-        std::fs::write(&p, format!("{uuid}\n"))?;
-        Ok(())
     }
 
     fn save(&self, provider: &str, model: &str, sf: &SessionFile) -> Result<()> {
@@ -275,7 +267,6 @@ impl SessionStore {
             }),
         )?;
         write_json_atomic(&self.conversation_path(&sf.uuid), &json!(sf.messages))?;
-        self.write_current(&sf.uuid)?;
         Ok(())
     }
 
@@ -290,39 +281,61 @@ impl SessionStore {
         Ok(sf)
     }
 
-    /// Resume the current session if it exists and matches provider/model.
+    /// Resume the most recently updated session matching provider/model;
+    /// None if no such session exists.
     fn load(&self, provider: &str, model: &str) -> Result<Option<SessionFile>> {
-        let Ok(pointer) = std::fs::read_to_string(self.current_pointer()) else {
+        let Ok(entries) = std::fs::read_dir(self.sessions_dir()) else {
             return Ok(None);
         };
-        let uuid = pointer.trim().to_string();
-        if uuid.is_empty() {
-            return Ok(None);
+        let mut best: Option<(u64, SessionFile)> = None;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let uuid = entry.file_name().to_string_lossy().into_owned();
+            let Ok(meta_text) = std::fs::read_to_string(self.meta_path(&uuid)) else {
+                continue; // not a session dir (or corrupted): skip
+            };
+            let Ok(meta) = serde_json::from_str::<Value>(&meta_text) else {
+                continue;
+            };
+            if meta["provider"] != provider || meta["model"] != model {
+                continue; // different provider/model: not ours
+            }
+            let updated_at = meta["updated_at"].as_u64().unwrap_or(0);
+            if best.as_ref().is_some_and(|(t, _)| updated_at <= *t) {
+                continue;
+            }
+            let messages = match std::fs::read_to_string(self.conversation_path(&uuid)) {
+                Ok(t) => serde_json::from_str::<Value>(&t)
+                    .ok()
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            best = Some((
+                updated_at,
+                SessionFile {
+                    uuid,
+                    messages,
+                    session_tokens: meta["session_tokens"].as_u64().unwrap_or(0),
+                    created_at: meta["created_at"].as_u64().unwrap_or_else(unix_now),
+                },
+            ));
         }
-        let Ok(meta_text) = std::fs::read_to_string(self.meta_path(&uuid)) else {
-            return Ok(None); // pointer dangling (session dir removed): start fresh
-        };
-        let meta: Value = serde_json::from_str(&meta_text)?;
-        if meta["provider"] != provider || meta["model"] != model {
-            return Ok(None); // different provider/model: start fresh
-        }
-        let messages = match std::fs::read_to_string(self.conversation_path(&uuid)) {
-            Ok(t) => serde_json::from_str::<Value>(&t)?
-                .as_array()
-                .cloned()
-                .unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
-        Ok(Some(SessionFile {
-            uuid,
-            messages,
-            session_tokens: meta["session_tokens"].as_u64().unwrap_or(0),
-            created_at: meta["created_at"].as_u64().unwrap_or_else(unix_now),
-        }))
+        Ok(best.map(|(_, sf)| sf))
     }
 }
 
 // ---- backend ---------------------------------------------------------------
+//
+// Streaming: both providers stream via SSE. The *final answer* text goes to
+// stdout as it arrives; *thinking/reasoning* content goes to stderr as it
+// arrives. The returned Value is the complete response (same shape as the
+// non-streaming call) so the ReAct loop is unchanged.
+//
+// Streaming is on by default; `MATE_STREAM=0` falls back to buffered calls.
 
 struct Backend {
     provider: Provider,
@@ -331,6 +344,7 @@ struct Backend {
     model: String,
     url: String,
     thinking: Option<ThinkingEffort>,
+    stream: bool,
 }
 
 impl Backend {
@@ -365,6 +379,7 @@ impl Backend {
             model: std::env::var("MATE_MODEL").unwrap_or_else(|_| default_model.into()),
             url,
             thinking: ThinkingEffort::from_env()?,
+            stream: std::env::var("MATE_STREAM").map(|v| v != "0").unwrap_or(true),
         })
     }
 
@@ -402,17 +417,39 @@ impl Backend {
     }
 
     async fn call_anthropic(&self, messages: &[Value]) -> Result<Value> {
-        self.post_json(self.anthropic_body(messages)).await
+        let mut body = self.anthropic_body(messages);
+        if self.stream {
+            body["stream"] = json!(true);
+        }
+        let resp = self.send(&body).await?;
+        if !self.stream || !is_sse(&resp) {
+            return Ok(resp.json().await?); // provider ignored `stream`
+        }
+        let mut state = AnthropicStreamState::default();
+        self.read_sse(resp, |event, data| state.handle(event, data))
+            .await?;
+        state.finish()
     }
 
     async fn call_openai(&self, input: &[Value]) -> Result<Value> {
-        self.post_json(self.openai_body(input)).await
+        let mut body = self.openai_body(input);
+        if self.stream {
+            body["stream"] = json!(true);
+        }
+        let resp = self.send(&body).await?;
+        if !self.stream || !is_sse(&resp) {
+            return Ok(resp.json().await?); // provider ignored `stream`
+        }
+        let mut state = OpenaiStreamState::default();
+        self.read_sse(resp, |event, data| state.handle(event, data))
+            .await?;
+        state.finish()
     }
 
-    async fn post_json(&self, body: Value) -> Result<Value> {
+    async fn send(&self, body: &Value) -> Result<reqwest::Response> {
         let mut delay = Duration::from_secs(1);
         for attempt in 0..4 {
-            let req = self.http.post(&self.url).json(&body);
+            let req = self.http.post(&self.url).json(body);
             let req = match self.provider {
                 Provider::Anthropic => req
                     .header("x-api-key", &self.key)
@@ -420,7 +457,7 @@ impl Backend {
                 Provider::OpenAI => req.bearer_auth(&self.key),
             };
             match req.send().await {
-                Ok(r) if r.status().is_success() => return Ok(r.json().await?),
+                Ok(r) if r.status().is_success() => return Ok(r),
                 Ok(r) if attempt < 3 && (r.status() == 429 || r.status().is_server_error()) => {
                     eprintln!("[retry] HTTP {}, waiting {delay:?}", r.status());
                 }
@@ -436,7 +473,317 @@ impl Backend {
         }
         unreachable!()
     }
+
+    /// Read an SSE body and call `on_event(event_name, data_json)` per event.
+    async fn read_sse(
+        &self,
+        resp: reqwest::Response,
+        mut on_event: impl FnMut(&str, &str) -> Result<()>,
+    ) -> Result<()> {
+        let mut stream = resp.bytes_stream();
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            buf.extend_from_slice(&chunk?);
+            while let Some(end) = find_sse_end(&buf) {
+                let block: Vec<u8> = buf.drain(..end).collect();
+                if let Some((event, data)) = parse_sse_block(&block) {
+                    if !data.is_empty() {
+                        on_event(&event, &data)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
+
+fn is_sse(resp: &reqwest::Response) -> bool {
+    resp.headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.contains("text/event-stream"))
+        .unwrap_or(false)
+}
+
+fn find_sse_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+        .or_else(|| buf.windows(2).position(|w| w == b"\n\n").map(|i| i + 2))
+}
+
+fn parse_sse_block(block: &[u8]) -> Option<(String, String)> {
+    let text = String::from_utf8_lossy(block);
+    let mut event = String::new();
+    let mut data_lines: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(v) = line.strip_prefix("event:") {
+            event = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("data:") {
+            data_lines.push(v.strip_prefix(' ').unwrap_or(v));
+        }
+    }
+    if data_lines.is_empty() {
+        return None;
+    }
+    Some((event, data_lines.join("\n")))
+}
+
+// ---- OpenAI streaming state -------------------------------------------------
+//
+// deepseek /responses SSE events (verified 2025-08-08):
+//   response.output_text.delta             -> final answer text
+//   response.reasoning_text.delta          -> thinking content (note: NOT the
+//                                             OpenAI-standard reasoning_summary_text)
+//   response.function_call_arguments.delta -> partial JSON args (ignored; the
+//                                             completed event carries the full item)
+//   response.completed                     -> full response JSON (used for history)
+//
+// Provider-specific event names are why this handler is per-provider and must
+// be re-verified when switching providers (see backlog).
+
+struct OpenaiStreamState {
+    response: Option<Value>,
+    error: Option<String>,
+    printed_text: bool,
+    printed_reasoning: bool,
+}
+
+impl Default for OpenaiStreamState {
+    fn default() -> Self {
+        Self {
+            response: None,
+            error: None,
+            printed_text: false,
+            printed_reasoning: false,
+        }
+    }
+}
+
+impl OpenaiStreamState {
+    fn handle(&mut self, event: &str, data: &str) -> Result<()> {
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            return Ok(()); // keep-alives / [DONE] / non-JSON
+        };
+        match event {
+            "response.output_text.delta" => {
+                if let Some(s) = v["delta"].as_str() {
+                    print!("{s}");
+                    let _ = std::io::stdout().flush();
+                    self.printed_text = true;
+                }
+            }
+            "response.output_text.done" => {
+                if self.printed_text {
+                    println!();
+                    self.printed_text = false;
+                }
+            }
+            "response.reasoning_text.delta" => {
+                if let Some(s) = v["delta"].as_str() {
+                    eprint!("{s}");
+                    let _ = std::io::stderr().flush();
+                    self.printed_reasoning = true;
+                }
+            }
+            "response.reasoning_text.done" => {
+                if self.printed_reasoning {
+                    eprintln!();
+                    self.printed_reasoning = false;
+                }
+            }
+            "response.completed" => {
+                self.response = v.get("response").cloned();
+            }
+            "response.failed" => {
+                self.error = Some(json!({ "event": event, "data": v }).to_string());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Value> {
+        match self.response {
+            Some(r) => Ok(r),
+            None => bail!(
+                "stream ended without response.completed{}",
+                self.error
+                    .map(|e| format!(": {e}"))
+                    .unwrap_or_default()
+            ),
+        }
+    }
+}
+
+// ---- Anthropic streaming state ---------------------------------------------
+//
+// SSE events (Anthropic Messages API, per docs — NOT live-verified here):
+//   message_start        -> message.id / usage.input_tokens
+//   content_block_start  -> index + content_block {type, id, name, ...}
+//   content_block_delta  -> text_delta | thinking_delta | signature_delta |
+//                           input_json_delta | redacted_thinking_delta
+//   content_block_stop / message_delta / message_stop
+//
+// Assistant content is reconstructed from the streamed blocks so the ReAct
+// loop can resend it verbatim (thinking blocks need their signature).
+
+#[derive(Default)]
+struct AnthropicBlock {
+    index: usize,
+    kind: String,
+    text: String,
+    id: String,
+    name: String,
+    signature: String,
+    printed: bool,
+}
+
+struct AnthropicStreamState {
+    message_id: String,
+    input_tokens: u64,
+    output_tokens: u64,
+    blocks: Vec<AnthropicBlock>,
+    stopped: bool,
+}
+
+impl Default for AnthropicStreamState {
+    fn default() -> Self {
+        Self {
+            message_id: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            blocks: Vec::new(),
+            stopped: false,
+        }
+    }
+}
+
+impl AnthropicStreamState {
+    fn block_mut(&mut self, index: usize) -> Result<&mut AnthropicBlock> {
+        self.blocks
+            .iter_mut()
+            .find(|b| b.index == index)
+            .with_context(|| format!("unknown content_block index {index}"))
+    }
+
+    fn handle(&mut self, event: &str, data: &str) -> Result<()> {
+        let v: Value = serde_json::from_str(data)?;
+        match event {
+            "message_start" => {
+                self.message_id = v["message"]["id"].as_str().unwrap_or("").to_string();
+                self.input_tokens = v["message"]["usage"]["input_tokens"].as_u64().unwrap_or(0);
+            }
+            "content_block_start" => {
+                let block = &v["content_block"];
+                let idx = v["index"].as_u64().unwrap_or(0) as usize;
+                self.blocks.push(AnthropicBlock {
+                    index: idx,
+                    kind: block["type"].as_str().unwrap_or("").to_string(),
+                    text: String::new(),
+                    id: block["id"].as_str().unwrap_or("").to_string(),
+                    name: block["name"].as_str().unwrap_or("").to_string(),
+                    signature: block["signature"].as_str().unwrap_or("").to_string(),
+                    printed: false,
+                });
+            }
+            "content_block_delta" => {
+                let idx = v["index"].as_u64().unwrap_or(0) as usize;
+                let d = &v["delta"];
+                let block = self.block_mut(idx)?;
+                match d["type"].as_str() {
+                    Some("text_delta") => {
+                        let s = d["text"].as_str().unwrap_or("");
+                        block.text.push_str(s);
+                        if !s.is_empty() {
+                            print!("{s}");
+                            let _ = std::io::stdout().flush();
+                            block.printed = true;
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        let s = d["thinking"].as_str().unwrap_or("");
+                        block.text.push_str(s);
+                        if !s.is_empty() {
+                            eprint!("{s}");
+                            let _ = std::io::stderr().flush();
+                            block.printed = true;
+                        }
+                    }
+                    Some("signature_delta") => {
+                        block.signature = d["signature"].as_str().unwrap_or("").to_string();
+                    }
+                    Some("input_json_delta") => {
+                        block.text.push_str(d["partial_json"].as_str().unwrap_or(""));
+                    }
+                    Some("redacted_thinking_delta") => {
+                        block.text.push_str(d["data"].as_str().unwrap_or(""));
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                let idx = v["index"].as_u64().unwrap_or(0) as usize;
+                if let Ok(b) = self.block_mut(idx) {
+                    if b.printed {
+                        match b.kind.as_str() {
+                            "text" => println!(),
+                            "thinking" => eprintln!(),
+                            _ => {}
+                        }
+                        b.printed = false;
+                    }
+                }
+            }
+            "message_delta" => {
+                self.output_tokens = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
+            }
+            "message_stop" => {
+                self.stopped = true;
+            }
+            "error" => bail!("anthropic stream error: {}", v["error"]),
+            _ => {} // ping, etc.
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Value> {
+        if !self.stopped {
+            bail!("anthropic stream ended before message_stop");
+        }
+        let content: Vec<Value> = self
+            .blocks
+            .iter()
+            .map(|b| match b.kind.as_str() {
+                "text" => json!({ "type": "text", "text": b.text }),
+                "thinking" => json!({
+                    "type": "thinking",
+                    "thinking": b.text,
+                    "signature": b.signature,
+                }),
+                "tool_use" => json!({
+                    "type": "tool_use",
+                    "id": b.id,
+                    "name": b.name,
+                    "input": serde_json::from_str(&b.text).unwrap_or(json!({})),
+                }),
+                "redacted_thinking" => json!({ "type": "redacted_thinking", "data": b.text }),
+                other => json!({ "type": other }),
+            })
+            .collect();
+        Ok(json!({
+            "id": self.message_id,
+            "content": content,
+            "usage": {
+                "input_tokens": self.input_tokens,
+                "output_tokens": self.output_tokens,
+            },
+        }))
+    }
+}
+
+// ---- main -------------------------------------------------------------------
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -451,7 +798,7 @@ async fn main() -> Result<()> {
     let mut rl = DefaultEditor::new()?;
     let _ = rl.load_history(HISTORY); // best-effort; first run has no file yet
 
-    println!("mate v0.3 — {} (ctrl-d to quit, /help)", backend.model);
+    println!("mate v0.4 — {} (ctrl-d to quit, /help)", backend.model);
     let result = run_session(&backend, &mut rl).await;
     let _ = rl.save_history(HISTORY); // best-effort; never fails a session
     result
@@ -475,7 +822,7 @@ async fn run_session(backend: &Backend, rl: &mut DefaultEditor) -> Result<()> {
     let provider_str = backend.provider.as_str();
     let store = SessionStore::default();
 
-    // resume the current session if it matches; otherwise create a fresh one
+    // resume the most recently updated matching session; otherwise start fresh
     let mut session = match store.load(provider_str, &backend.model)? {
         Some(sf) => {
             println!(
@@ -529,7 +876,9 @@ async fn run_session(backend: &Backend, rl: &mut DefaultEditor) -> Result<()> {
         };
         session.messages.push(user_item.clone());
 
-        // ReAct loop: keep calling until the model stops asking for tools
+        // ReAct loop: keep calling until the model stops asking for tools.
+        // Text/thinking are printed while streaming; here we only handle tools
+        // and history.
         let mut turn_tokens: u64 = 0;
         loop {
             let resp = match backend.provider {
@@ -542,21 +891,19 @@ async fn run_session(backend: &Backend, rl: &mut DefaultEditor) -> Result<()> {
             match backend.provider {
                 Provider::Anthropic => {
                     let content = resp["content"].clone();
-                    session.messages.push(json!({ "role": "assistant", "content": content }));
+                    session
+                        .messages
+                        .push(json!({ "role": "assistant", "content": content }));
                     for block in content.as_array().map(Vec::as_slice).unwrap_or(&[]) {
-                        match block["type"].as_str() {
-                            Some("text") => println!("{}", block["text"].as_str().unwrap_or("")),
-                            Some("tool_use") => {
-                                let (out, is_error) =
-                                    exec_tool(block["name"].as_str().unwrap_or(""), &block["input"]);
-                                tool_results.push(json!({
-                                    "type": "tool_result",
-                                    "tool_use_id": block["id"],
-                                    "content": out,
-                                    "is_error": is_error,
-                                }));
-                            }
-                            _ => {}
+                        if block["type"] == "tool_use" {
+                            let (out, is_error) =
+                                exec_tool(block["name"].as_str().unwrap_or(""), &block["input"]);
+                            tool_results.push(json!({
+                                "type": "tool_result",
+                                "tool_use_id": block["id"],
+                                "content": out,
+                                "is_error": is_error,
+                            }));
                         }
                     }
                     if tool_results.is_empty() {
@@ -570,27 +917,17 @@ async fn run_session(backend: &Backend, rl: &mut DefaultEditor) -> Result<()> {
                     // output items (message / function_call / reasoning) are echoed back into input verbatim
                     for item in resp["output"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
                         session.messages.push(item.clone());
-                        match item["type"].as_str() {
-                            Some("message") => {
-                                for c in item["content"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-                                    if c["type"] == "output_text" {
-                                        println!("{}", c["text"].as_str().unwrap_or(""));
-                                    }
-                                }
-                            }
-                            Some("function_call") => {
-                                let input: Value =
-                                    serde_json::from_str(item["arguments"].as_str().unwrap_or("{}"))
-                                        .unwrap_or_else(|_| json!({}));
-                                let (out, is_error) =
-                                    exec_tool(item["name"].as_str().unwrap_or(""), &input);
-                                tool_results.push(json!({
-                                    "type": "function_call_output",
-                                    "call_id": item["call_id"],
-                                    "output": if is_error { format!("ERROR: {out}") } else { out },
-                                }));
-                            }
-                            _ => {}
+                        if item["type"] == "function_call" {
+                            let input: Value =
+                                serde_json::from_str(item["arguments"].as_str().unwrap_or("{}"))
+                                    .unwrap_or_else(|_| json!({}));
+                            let (out, is_error) =
+                                exec_tool(item["name"].as_str().unwrap_or(""), &input);
+                            tool_results.push(json!({
+                                "type": "function_call_output",
+                                "call_id": item["call_id"],
+                                "output": if is_error { format!("ERROR: {out}") } else { out },
+                            }));
                         }
                     }
                     if tool_results.is_empty() {
@@ -624,6 +961,7 @@ mod tests {
             model: "m".into(),
             url: "u".into(),
             thinking,
+            stream: false,
         }
     }
 
@@ -685,14 +1023,83 @@ mod tests {
     }
 
     #[test]
+    fn sse_parsing() {
+        // \n\n framing
+        let block = b"event: foo\ndata: {\"a\":1}\n\n";
+        let (ev, data) = parse_sse_block(block).unwrap();
+        assert_eq!(ev, "foo");
+        assert_eq!(data, "{\"a\":1}");
+        assert_eq!(find_sse_end(block), Some(block.len()));
+
+        // \r\n framing + multi-line data
+        let block = b"event: bar\r\ndata: line1\r\ndata: line2\r\n\r\n";
+        let (ev, data) = parse_sse_block(block).unwrap();
+        assert_eq!(ev, "bar");
+        assert_eq!(data, "line1\nline2");
+
+        // no blank line yet -> not complete
+        assert!(find_sse_end(b"event: x\ndata: y").is_none());
+        // data-less block -> None
+        assert!(parse_sse_block(b"event: ping\n\n").is_none());
+    }
+
+    #[test]
+    fn openai_stream_state_reconstructs() {
+        let mut st = OpenaiStreamState::default();
+        let events = [
+            ("response.output_text.delta", json!({"delta": "hel"})),
+            ("response.output_text.delta", json!({"delta": "lo"})),
+            ("response.output_text.done", json!({})),
+            (
+                "response.completed",
+                json!({"response": {"id": "r1", "output": [{"type": "message"}], "usage": {"input_tokens": 10, "output_tokens": 2}}}),
+            ),
+        ];
+        for (ev, data) in events {
+            st.handle(ev, &data.to_string()).unwrap();
+        }
+        let resp = st.finish().unwrap();
+        assert_eq!(resp["id"], "r1");
+        assert_eq!(resp["usage"]["input_tokens"], 10);
+    }
+
+    #[test]
+    fn anthropic_stream_state_reconstructs() {
+        let mut st = AnthropicStreamState::default();
+        let events = [
+            ("message_start", json!({"message": {"id": "msg_1", "usage": {"input_tokens": 5}}})),
+            ("content_block_start", json!({"index": 0, "content_block": {"type": "text"}})),
+            ("content_block_delta", json!({"index": 0, "delta": {"type": "text_delta", "text": "hi"}})),
+            ("content_block_stop", json!({"index": 0})),
+            ("content_block_start", json!({"index": 1, "content_block": {"type": "tool_use", "id": "tu_1", "name": "bash"}})),
+            ("content_block_delta", json!({"index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"command\":\"echo"}})),
+            ("content_block_delta", json!({"index": 1, "delta": {"type": "input_json_delta", "partial_json": " hi\"}"}})),
+            ("content_block_stop", json!({"index": 1})),
+            ("message_delta", json!({"usage": {"output_tokens": 9}})),
+            ("message_stop", json!({})),
+        ];
+        for (ev, data) in events {
+            st.handle(ev, &data.to_string()).unwrap();
+        }
+        let resp = st.finish().unwrap();
+        assert_eq!(resp["id"], "msg_1");
+        assert_eq!(resp["usage"]["input_tokens"], 5);
+        assert_eq!(resp["usage"]["output_tokens"], 9);
+        let blocks = resp["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], "hi");
+        assert_eq!(blocks[1]["type"], "tool_use");
+        assert_eq!(blocks[1]["input"]["command"], "echo hi");
+    }
+
+    #[test]
     fn session_store_roundtrip() {
         let root = std::env::temp_dir().join(format!("mate_test_{}", std::process::id()));
         let store = SessionStore { root: root.clone() };
 
-        // create -> empty session dirs + pointer
+        // create -> empty session dirs
         let mut sf = store.create("openai", "m").unwrap();
         assert!(store.session_dir(&sf.uuid).is_dir());
-        assert!(store.current_pointer().exists());
         assert_eq!(sf.messages.len(), 0);
 
         // save conversation + tokens, then reload
@@ -709,9 +1116,12 @@ mod tests {
         assert!(store.load("anthropic", "m").unwrap().is_none());
         assert!(store.load("openai", "other").unwrap().is_none());
 
-        // dangling pointer (session dir removed) -> None
-        std::fs::remove_dir_all(store.session_dir(&sf.uuid)).unwrap();
-        assert!(store.load("openai", "m").unwrap().is_none());
+        // newer session wins (most recent updated_at)
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let newer = store.create("openai", "m").unwrap();
+        store.save("openai", "m", &newer).unwrap();
+        let resumed = store.load("openai", "m").unwrap().expect("resumed");
+        assert_eq!(resumed.uuid, newer.uuid);
 
         std::fs::remove_dir_all(&root).ok();
     }
