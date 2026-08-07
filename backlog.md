@@ -11,14 +11,15 @@
 - [x] API 重试（429/5xx 指数退避）、工具输出 30KB 截断
 - [x] token 统计（turn 新增 / session 总计）
 - [x] `MATE_THINKING_EFFORT`（openai reasoning.effort / anthropic thinking budget）
-- [x] context persistent：会话存盘 `~/.mate/session.json`（原子写），重启自动恢复；REPL 新增 `/new` `/tokens`
+- [x] context persistent v2：`~/.mate/sessions/<uuid>/`（`session.json` 元数据 + `conversation.json` 消息，原子写）+ `sessions/current` 指针；重启恢复；`/new` 开新会话；REPL `/new` `/tokens`
 
 ## M2 — 单 Agent loop 打磨（当前）
 
 - [ ] Streaming 输出（现在长回答要干等）
-- [ ] 历史压缩/裁剪 —— 本地 summary + 滑动窗口，payload 级增量（真正不再全量重发）【Context Engineering】
+- [ ] 长会话策略【Context Engineering】【sliding window 已否决：静默失忆不可接受】
+  - 保持全量上下文，成本靠 provider prompt cache（deepseek 实测 ~93% 命中，全量重发只按尾部付费）
+  - 若要压缩：必须显式、可回溯（旧消息归档成 summary 且用户可回看原文），绝不静默丢
   - 2025-08-08 调查：`previous_response_id` 在 deepseek /responses 上**不可用**（只带上一响应输出，3 步链丢首条上下文）→ 弃用
-  - 成本侧已由 provider 兜底：deepseek prompt cache 前缀式、对增长会话生效（实测第 2 轮起 ~93% input 走缓存），全量重发只按尾部付费
   - anthropic 侧等价物（cache_control）未实现
 - [ ] Prompt caching（Anthropic cache_control，省最大头的重复 input）
 - [ ] System prompt 工程（现在只有两句话）
@@ -57,3 +58,11 @@
 - [ ] `/stop` 等中断指令：用户可随时中止当前工作（停止 ReAct 循环 / 中断写文件），agent 要尽快安全退出当前动作
 - [ ] 或者 pending 消息队列：用户消息先入队，等当前任务到安全点（一轮 ReAct 结束 / 一次 commit / 一个工具调用完成）再处理，避免互相踩
 - [ ] 两者可结合：中断指令优先入队并标记，其他消息排队
+
+## Provider 行为不可移植（2025-08-08）
+
+DeepSeek 上实测的行为（previous_response_id 丢上下文、prompt cache 前缀命中 ~93%）**不代表**其他 OpenAI-compatible Responses provider——现在只是运气好。Mate 目标 model/agent agnostic，不能把单家实测当通用假设写死。
+
+- [ ] provider 能力抽象：per-provider capability 探测或显式配置（previous_response_id / prompt cache / reasoning / tool 语义…）
+- [ ] 行为差异留档：每个 provider 的实测行为记录在哪、何时重测
+- [ ] 排期待定（用户自排）

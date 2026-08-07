@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use rustyline::{DefaultEditor, error::ReadlineError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
 
 const MAX_TOOL_OUTPUT: usize = 30_000;
 
@@ -185,7 +186,32 @@ fn load_dotenv() {
     }
 }
 
-// ---- session persistence -------------------------------------------------
+// ---- session store ----------------------------------------------------------
+//
+// Layout (extensible; later artifacts — memory, logs, files, … — live in the
+// per-session dir too):
+//
+//   ~/.mate/
+//     sessions/
+//       current                 # pointer file: uuid of the active session
+//       <uuid>/
+//         session.json          # metadata: provider/model/timestamps/tokens
+//         conversation.json     # messages, provider-native format
+//         (future) memory.md, artifacts/, logs/, ...
+//
+// A session is resumed only if its provider/model match the running backend;
+// otherwise a fresh one is created and becomes current.
+
+struct SessionFile {
+    uuid: String,
+    messages: Vec<Value>,
+    session_tokens: u64,
+    created_at: u64,
+}
+
+struct SessionStore {
+    root: PathBuf,
+}
 
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -194,61 +220,106 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Session data persisted to disk so a restart can restore the conversation.
-/// `messages` is kept in the active provider's native format (no cross-provider
-/// switching mid-session), so the file also records which provider/model it
-/// belongs to; a mismatch means "start fresh".
-struct SessionFile {
-    messages: Vec<Value>,
-    session_tokens: u64,
-    created_at: u64,
-}
-
-fn data_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".mate")
-}
-
-fn session_path() -> PathBuf {
-    data_dir().join("session.json")
-}
-
-fn save_session_at(path: &Path, provider: &str, model: &str, sf: &SessionFile) -> Result<()> {
+fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
-    let data = json!({
-        "provider": provider,
-        "model": model,
-        "created_at": sf.created_at,
-        "updated_at": unix_now(),
-        "session_tokens": sf.session_tokens,
-        "messages": sf.messages,
-    });
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&data)?)?;
+    std::fs::write(&tmp, serde_json::to_string_pretty(value)?)?;
     std::fs::rename(&tmp, path)?; // atomic-ish; a crash leaves at most a stale tmp
     Ok(())
 }
 
-fn save_session(provider: &str, model: &str, sf: &SessionFile) -> Result<()> {
-    save_session_at(&session_path(), provider, model, sf)
-}
-
-fn load_session_at(path: &Path, provider: &str, model: &str) -> Result<Option<SessionFile>> {
-    let Ok(text) = std::fs::read_to_string(path) else { return Ok(None) };
-    let v: Value = serde_json::from_str(&text)?;
-    if v["provider"] != provider || v["model"] != model {
-        return Ok(None); // different provider/model: start fresh
+impl SessionStore {
+    fn default() -> Self {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        Self {
+            root: PathBuf::from(home).join(".mate"),
+        }
     }
-    Ok(Some(SessionFile {
-        messages: v["messages"].as_array().cloned().unwrap_or_default(),
-        session_tokens: v["session_tokens"].as_u64().unwrap_or(0),
-        created_at: v["created_at"].as_u64().unwrap_or_else(unix_now),
-    }))
-}
 
-fn load_session(provider: &str, model: &str) -> Result<Option<SessionFile>> {
-    load_session_at(&session_path(), provider, model)
+    fn sessions_dir(&self) -> PathBuf {
+        self.root.join("sessions")
+    }
+    fn current_pointer(&self) -> PathBuf {
+        self.sessions_dir().join("current")
+    }
+    fn session_dir(&self, uuid: &str) -> PathBuf {
+        self.sessions_dir().join(uuid)
+    }
+    fn meta_path(&self, uuid: &str) -> PathBuf {
+        self.session_dir(uuid).join("session.json")
+    }
+    fn conversation_path(&self, uuid: &str) -> PathBuf {
+        self.session_dir(uuid).join("conversation.json")
+    }
+
+    fn write_current(&self, uuid: &str) -> Result<()> {
+        let p = self.current_pointer();
+        std::fs::create_dir_all(p.parent().unwrap_or_else(|| Path::new(".")))?;
+        std::fs::write(&p, format!("{uuid}\n"))?;
+        Ok(())
+    }
+
+    fn save(&self, provider: &str, model: &str, sf: &SessionFile) -> Result<()> {
+        let dir = self.session_dir(&sf.uuid);
+        std::fs::create_dir_all(&dir)?;
+        write_json_atomic(
+            &self.meta_path(&sf.uuid),
+            &json!({
+                "uuid": sf.uuid,
+                "provider": provider,
+                "model": model,
+                "created_at": sf.created_at,
+                "updated_at": unix_now(),
+                "session_tokens": sf.session_tokens,
+            }),
+        )?;
+        write_json_atomic(&self.conversation_path(&sf.uuid), &json!(sf.messages))?;
+        self.write_current(&sf.uuid)?;
+        Ok(())
+    }
+
+    fn create(&self, provider: &str, model: &str) -> Result<SessionFile> {
+        let sf = SessionFile {
+            uuid: Uuid::new_v4().to_string(),
+            messages: Vec::new(),
+            session_tokens: 0,
+            created_at: unix_now(),
+        };
+        self.save(provider, model, &sf)?;
+        Ok(sf)
+    }
+
+    /// Resume the current session if it exists and matches provider/model.
+    fn load(&self, provider: &str, model: &str) -> Result<Option<SessionFile>> {
+        let Ok(pointer) = std::fs::read_to_string(self.current_pointer()) else {
+            return Ok(None);
+        };
+        let uuid = pointer.trim().to_string();
+        if uuid.is_empty() {
+            return Ok(None);
+        }
+        let Ok(meta_text) = std::fs::read_to_string(self.meta_path(&uuid)) else {
+            return Ok(None); // pointer dangling (session dir removed): start fresh
+        };
+        let meta: Value = serde_json::from_str(&meta_text)?;
+        if meta["provider"] != provider || meta["model"] != model {
+            return Ok(None); // different provider/model: start fresh
+        }
+        let messages = match std::fs::read_to_string(self.conversation_path(&uuid)) {
+            Ok(t) => serde_json::from_str::<Value>(&t)?
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        Ok(Some(SessionFile {
+            uuid,
+            messages,
+            session_tokens: meta["session_tokens"].as_u64().unwrap_or(0),
+            created_at: meta["created_at"].as_u64().unwrap_or_else(unix_now),
+        }))
+    }
 }
 
 // ---- backend ---------------------------------------------------------------
@@ -380,7 +451,7 @@ async fn main() -> Result<()> {
     let mut rl = DefaultEditor::new()?;
     let _ = rl.load_history(HISTORY); // best-effort; first run has no file yet
 
-    println!("mate v0.2 — {} (ctrl-d to quit, /help)", backend.model);
+    println!("mate v0.3 — {} (ctrl-d to quit, /help)", backend.model);
     let result = run_session(&backend, &mut rl).await;
     let _ = rl.save_history(HISTORY); // best-effort; never fails a session
     result
@@ -393,7 +464,8 @@ async fn main() -> Result<()> {
 /// response's output*, NOT the full conversation (a 3-step chain lost the
 /// first message's content). So true wire-level deltas would silently drop
 /// context — NOT usable. Do not re-add without proving full-context
-/// continuation on the target provider.
+/// continuation on the target provider. (And per backlog: provider behavior
+/// is not portable — re-verify per provider.)
 ///
 /// Cost side is already handled by the provider: deepseek's prompt cache is
 /// prefix-based and works on growing conversations (measured ~93% of input
@@ -401,21 +473,25 @@ async fn main() -> Result<()> {
 /// appended tail. Anthropic's equivalent (cache_control) is backlogged.
 async fn run_session(backend: &Backend, rl: &mut DefaultEditor) -> Result<()> {
     let provider_str = backend.provider.as_str();
+    let store = SessionStore::default();
 
-    // restore persisted session (best-effort; provider/model mismatch -> fresh)
-    let mut created_at = unix_now();
-    let mut messages: Vec<Value> = Vec::new();
-    let mut session_tokens: u64 = 0;
-    if let Some(restored) = load_session(provider_str, &backend.model)? {
-        messages = restored.messages;
-        session_tokens = restored.session_tokens;
-        created_at = restored.created_at;
-        println!(
-            "[session] restored {} messages, {} tokens",
-            messages.len(),
-            session_tokens
-        );
-    }
+    // resume the current session if it matches; otherwise create a fresh one
+    let mut session = match store.load(provider_str, &backend.model)? {
+        Some(sf) => {
+            println!(
+                "[session] resumed {} — {} messages, {} tokens",
+                sf.uuid,
+                sf.messages.len(),
+                sf.session_tokens
+            );
+            sf
+        }
+        None => {
+            let sf = store.create(provider_str, &backend.model)?;
+            println!("[session] new {}", sf.uuid);
+            sf
+        }
+    };
 
     loop {
         let line = match rl.readline("> ") {
@@ -430,17 +506,10 @@ async fn run_session(backend: &Backend, rl: &mut DefaultEditor) -> Result<()> {
         if line.starts_with('/') {
             match line.trim() {
                 "/new" => {
-                    messages.clear();
-                    session_tokens = 0;
-                    created_at = unix_now();
-                    println!("[session] cleared");
-                    let _ = save_session(provider_str, &backend.model, &SessionFile {
-                        messages: messages.clone(),
-                        session_tokens,
-                        created_at,
-                    });
+                    session = store.create(provider_str, &backend.model)?;
+                    println!("[session] new {}", session.uuid);
                 }
-                "/tokens" => println!("[tokens] session {session_tokens}"),
+                "/tokens" => println!("[tokens] session {}", session.session_tokens),
                 "/help" => println!("commands: /new  /tokens  /help   (ctrl-d quits)"),
                 other => println!("unknown command: {other}  (try /help)"),
             }
@@ -458,14 +527,14 @@ async fn run_session(backend: &Backend, rl: &mut DefaultEditor) -> Result<()> {
                 "content": [ { "type": "input_text", "text": line } ],
             }),
         };
-        messages.push(user_item.clone());
+        session.messages.push(user_item.clone());
 
         // ReAct loop: keep calling until the model stops asking for tools
         let mut turn_tokens: u64 = 0;
         loop {
             let resp = match backend.provider {
-                Provider::Anthropic => backend.call_anthropic(&messages).await?,
-                Provider::OpenAI => backend.call_openai(&messages).await?,
+                Provider::Anthropic => backend.call_anthropic(&session.messages).await?,
+                Provider::OpenAI => backend.call_openai(&session.messages).await?,
             };
             turn_tokens += usage_tokens(&resp);
 
@@ -473,7 +542,7 @@ async fn run_session(backend: &Backend, rl: &mut DefaultEditor) -> Result<()> {
             match backend.provider {
                 Provider::Anthropic => {
                     let content = resp["content"].clone();
-                    messages.push(json!({ "role": "assistant", "content": content }));
+                    session.messages.push(json!({ "role": "assistant", "content": content }));
                     for block in content.as_array().map(Vec::as_slice).unwrap_or(&[]) {
                         match block["type"].as_str() {
                             Some("text") => println!("{}", block["text"].as_str().unwrap_or("")),
@@ -493,12 +562,14 @@ async fn run_session(backend: &Backend, rl: &mut DefaultEditor) -> Result<()> {
                     if tool_results.is_empty() {
                         break;
                     }
-                    messages.push(json!({ "role": "user", "content": tool_results }));
+                    session
+                        .messages
+                        .push(json!({ "role": "user", "content": tool_results }));
                 }
                 Provider::OpenAI => {
                     // output items (message / function_call / reasoning) are echoed back into input verbatim
                     for item in resp["output"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-                        messages.push(item.clone());
+                        session.messages.push(item.clone());
                         match item["type"].as_str() {
                             Some("message") => {
                                 for c in item["content"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
@@ -526,19 +597,15 @@ async fn run_session(backend: &Backend, rl: &mut DefaultEditor) -> Result<()> {
                         break;
                     }
                     // function_call_output are top-level input items, not wrapped in a message
-                    messages.append(&mut tool_results);
+                    session.messages.append(&mut tool_results);
                 }
             }
         }
-        session_tokens += turn_tokens;
-        eprintln!("[tokens] turn +{turn_tokens} | session {session_tokens}");
+        session.session_tokens += turn_tokens;
+        eprintln!("[tokens] turn +{turn_tokens} | session {}", session.session_tokens);
 
         // persist after each completed turn (crash-safe)
-        if let Err(e) = save_session(provider_str, &backend.model, &SessionFile {
-            messages: messages.clone(),
-            session_tokens,
-            created_at,
-        }) {
+        if let Err(e) = store.save(provider_str, &backend.model, &session) {
             eprintln!("[session] save failed: {e:#}");
         }
     }
@@ -618,30 +685,34 @@ mod tests {
     }
 
     #[test]
-    fn session_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("mate_test_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("session.json");
+    fn session_store_roundtrip() {
+        let root = std::env::temp_dir().join(format!("mate_test_{}", std::process::id()));
+        let store = SessionStore { root: root.clone() };
 
-        let sf = SessionFile {
-            messages: vec![json!({"role": "user", "content": "hi"})],
-            session_tokens: 42,
-            created_at: 7,
-        };
-        save_session_at(&path, "openai", "m", &sf).unwrap();
-        assert!(path.exists());
+        // create -> empty session dirs + pointer
+        let mut sf = store.create("openai", "m").unwrap();
+        assert!(store.session_dir(&sf.uuid).is_dir());
+        assert!(store.current_pointer().exists());
+        assert_eq!(sf.messages.len(), 0);
 
-        let loaded = load_session_at(&path, "openai", "m").unwrap().expect("restored");
+        // save conversation + tokens, then reload
+        sf.messages = vec![json!({"role": "user", "content": "hi"})];
+        sf.session_tokens = 42;
+        store.save("openai", "m", &sf).unwrap();
+
+        let loaded = store.load("openai", "m").unwrap().expect("resumed");
+        assert_eq!(loaded.uuid, sf.uuid);
         assert_eq!(loaded.session_tokens, 42);
-        assert_eq!(loaded.created_at, 7);
         assert_eq!(loaded.messages.len(), 1);
 
-        // provider/model mismatch -> fresh session
-        assert!(load_session_at(&path, "anthropic", "m").unwrap().is_none());
-        assert!(load_session_at(&path, "openai", "other").unwrap().is_none());
-        // missing file -> fresh session
-        assert!(load_session_at(&dir.join("nope.json"), "openai", "m").unwrap().is_none());
+        // provider/model mismatch -> None (start fresh)
+        assert!(store.load("anthropic", "m").unwrap().is_none());
+        assert!(store.load("openai", "other").unwrap().is_none());
 
-        std::fs::remove_dir_all(&dir).ok();
+        // dangling pointer (session dir removed) -> None
+        std::fs::remove_dir_all(store.session_dir(&sf.uuid)).unwrap();
+        assert!(store.load("openai", "m").unwrap().is_none());
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }
