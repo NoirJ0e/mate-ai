@@ -1,16 +1,15 @@
 use anyhow::{Context, Result, bail};
-use serde_json::{Value, json};
 use rustyline::{DefaultEditor, error::ReadlineError};
+use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_stream::StreamExt;
 use uuid::Uuid;
 
-const MAX_TOOL_OUTPUT: usize = 30_000;
+mod prompt;
 
-const SYSTEM_PROMPT: &str = "You are Mate, a personal agent running on the user's machine. \
-You can read/write files and run shell commands. Use tools when needed and report results concisely.";
+const MAX_TOOL_OUTPUT: usize = 30_000;
 
 #[derive(Clone, Copy)]
 enum Provider {
@@ -116,7 +115,10 @@ fn run_tool(name: &str, input: &Value) -> Result<String> {
     match name {
         "bash" => {
             let cmd = input["command"].as_str().context("missing `command`")?;
-            let out = std::process::Command::new("sh").arg("-c").arg(cmd).output()?;
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .output()?;
             let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
             s.push_str(&String::from_utf8_lossy(&out.stderr));
             if !out.status.success() {
@@ -164,15 +166,22 @@ fn truncate(mut s: String) -> String {
 // both providers use input_tokens/output_tokens; cache fields are Anthropic-only (billed separately from input_tokens)
 fn usage_tokens(resp: &Value) -> u64 {
     let u = &resp["usage"];
-    ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
-        .iter()
-        .map(|k| u[k].as_u64().unwrap_or(0))
-        .sum()
+    [
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ]
+    .iter()
+    .map(|k| u[k].as_u64().unwrap_or(0))
+    .sum()
 }
 
 // minimal .env loader; real env vars win. KEY=VALUE lines, `#` comments, optional double quotes
 fn load_dotenv() {
-    let Ok(s) = std::fs::read_to_string(".env") else { return };
+    let Ok(s) = std::fs::read_to_string(".env") else {
+        return;
+    };
     for line in s.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -384,15 +393,17 @@ impl Backend {
             model: std::env::var("MATE_MODEL").unwrap_or_else(|_| default_model.into()),
             url,
             thinking: ThinkingEffort::from_env()?,
-            stream: std::env::var("MATE_STREAM").map(|v| v != "0").unwrap_or(true),
+            stream: std::env::var("MATE_STREAM")
+                .map(|v| v != "0")
+                .unwrap_or(true),
         })
     }
 
-    fn anthropic_body(&self, messages: &[Value]) -> Value {
+    fn anthropic_body(&self, messages: &[Value], system: &str) -> Value {
         let mut body = json!({
             "model": self.model,
             "max_tokens": 8192,
-            "system": SYSTEM_PROMPT,
+            "system": system,
             "tools": tool_defs(self.provider),
             "messages": messages,
         });
@@ -407,11 +418,11 @@ impl Backend {
         body
     }
 
-    fn openai_body(&self, input: &[Value]) -> Value {
+    fn openai_body(&self, input: &[Value], system: &str) -> Value {
         let mut body = json!({
             "model": self.model,
             "max_output_tokens": 8192,
-            "instructions": SYSTEM_PROMPT,
+            "instructions": system,
             "tools": tool_defs(self.provider),
             "input": input,
         });
@@ -421,8 +432,8 @@ impl Backend {
         body
     }
 
-    async fn call_anthropic(&self, messages: &[Value]) -> Result<Value> {
-        let mut body = self.anthropic_body(messages);
+    async fn call_anthropic(&self, messages: &[Value], system: &str) -> Result<Value> {
+        let mut body = self.anthropic_body(messages, system);
         if self.stream {
             body["stream"] = json!(true);
         }
@@ -436,8 +447,8 @@ impl Backend {
         state.finish()
     }
 
-    async fn call_openai(&self, input: &[Value]) -> Result<Value> {
-        let mut body = self.openai_body(input);
+    async fn call_openai(&self, input: &[Value], system: &str) -> Result<Value> {
+        let mut body = self.openai_body(input, system);
         if self.stream {
             body["stream"] = json!(true);
         }
@@ -614,9 +625,7 @@ impl OpenaiStreamState {
             Some(r) => Ok(r),
             None => bail!(
                 "stream ended without response.completed{}",
-                self.error
-                    .map(|e| format!(": {e}"))
-                    .unwrap_or_default()
+                self.error.map(|e| format!(": {e}")).unwrap_or_default()
             ),
         }
     }
@@ -720,7 +729,9 @@ impl AnthropicStreamState {
                         block.signature = d["signature"].as_str().unwrap_or("").to_string();
                     }
                     Some("input_json_delta") => {
-                        block.text.push_str(d["partial_json"].as_str().unwrap_or(""));
+                        block
+                            .text
+                            .push_str(d["partial_json"].as_str().unwrap_or(""));
                     }
                     Some("redacted_thinking_delta") => {
                         block.text.push_str(d["data"].as_str().unwrap_or(""));
@@ -803,7 +814,9 @@ async fn main() -> Result<()> {
         match arg.as_str() {
             "-c" | "--continue" => resume = true,
             "-r" | "--resume" => {
-                eprintln!("[mate] resume picker not implemented yet (stretch goal); continuing most recent session");
+                eprintln!(
+                    "[mate] resume picker not implemented yet (stretch goal); continuing most recent session"
+                );
                 resume = true;
             }
             "-h" | "--help" => {
@@ -880,7 +893,7 @@ async fn run_session(backend: &Backend, rl: &mut DefaultEditor, resume: bool) ->
     loop {
         let line = match rl.readline("> ") {
             Ok(line) => line,
-            Err(ReadlineError::Eof) => break,            // ctrl-d: quit
+            Err(ReadlineError::Eof) => break, // ctrl-d: quit
             Err(ReadlineError::Interrupted) => continue, // ctrl-c: drop current line, re-prompt
             Err(e) => return Err(e.into()),
         };
@@ -918,9 +931,12 @@ async fn run_session(backend: &Backend, rl: &mut DefaultEditor, resume: bool) ->
         // and history.
         let mut turn_tokens: u64 = 0;
         loop {
+            // System prompt is re-loaded each iteration: two tiny file reads,
+            // and edits to SOUL.md / AGENTS.md apply on the next turn.
+            let system = prompt::SystemPrompt::load(Path::new(&cwd)).render();
             let resp = match backend.provider {
-                Provider::Anthropic => backend.call_anthropic(&session.messages).await?,
-                Provider::OpenAI => backend.call_openai(&session.messages).await?,
+                Provider::Anthropic => backend.call_anthropic(&session.messages, &system).await?,
+                Provider::OpenAI => backend.call_openai(&session.messages, &system).await?,
             };
             turn_tokens += usage_tokens(&resp);
 
@@ -976,7 +992,10 @@ async fn run_session(backend: &Backend, rl: &mut DefaultEditor, resume: bool) ->
             }
         }
         session.session_tokens += turn_tokens;
-        eprintln!("[tokens] turn +{turn_tokens} | session {}", session.session_tokens);
+        eprintln!(
+            "[tokens] turn +{turn_tokens} | session {}",
+            session.session_tokens
+        );
 
         // persist after each completed turn (crash-safe)
         if let Err(e) = store.save(&cwd, provider_str, &backend.model, &session) {
@@ -1025,14 +1044,14 @@ mod tests {
     fn thinking_effort_request_body() {
         // OpenAI: reasoning.effort
         let b = test_backend(Provider::OpenAI, Some(ThinkingEffort::High));
-        let body = b.openai_body(&[]);
+        let body = b.openai_body(&[], "sys");
         assert_eq!(body["reasoning"]["effort"], "high");
         assert!(body.get("thinking").is_none());
         assert!(body["input"].is_array());
 
         // Anthropic: thinking budget, max_tokens bumped above budget
         let b = test_backend(Provider::Anthropic, Some(ThinkingEffort::Low));
-        let body = b.anthropic_body(&[]);
+        let body = b.anthropic_body(&[], "sys");
         assert_eq!(body["thinking"]["type"], "enabled");
         assert_eq!(body["thinking"]["budget_tokens"], 2048);
         assert!(body["max_tokens"].as_u64().unwrap() > 2048);
@@ -1042,8 +1061,8 @@ mod tests {
         for provider in [Provider::OpenAI, Provider::Anthropic] {
             let b = test_backend(provider, None);
             let body = match provider {
-                Provider::OpenAI => b.openai_body(&[]),
-                Provider::Anthropic => b.anthropic_body(&[]),
+                Provider::OpenAI => b.openai_body(&[], "sys"),
+                Provider::Anthropic => b.anthropic_body(&[], "sys"),
             };
             assert!(body.get("reasoning").is_none());
             assert!(body.get("thinking").is_none());
@@ -1053,9 +1072,18 @@ mod tests {
     #[test]
     fn thinking_effort_parsing() {
         assert_eq!(ThinkingEffort::parse(None).unwrap(), None);
-        assert_eq!(ThinkingEffort::parse(Some("low")).unwrap(), Some(ThinkingEffort::Low));
-        assert_eq!(ThinkingEffort::parse(Some("medium")).unwrap(), Some(ThinkingEffort::Medium));
-        assert_eq!(ThinkingEffort::parse(Some("high")).unwrap(), Some(ThinkingEffort::High));
+        assert_eq!(
+            ThinkingEffort::parse(Some("low")).unwrap(),
+            Some(ThinkingEffort::Low)
+        );
+        assert_eq!(
+            ThinkingEffort::parse(Some("medium")).unwrap(),
+            Some(ThinkingEffort::Medium)
+        );
+        assert_eq!(
+            ThinkingEffort::parse(Some("high")).unwrap(),
+            Some(ThinkingEffort::High)
+        );
         assert!(ThinkingEffort::parse(Some("ultra")).is_err());
     }
 
@@ -1104,13 +1132,31 @@ mod tests {
     fn anthropic_stream_state_reconstructs() {
         let mut st = AnthropicStreamState::default();
         let events = [
-            ("message_start", json!({"message": {"id": "msg_1", "usage": {"input_tokens": 5}}})),
-            ("content_block_start", json!({"index": 0, "content_block": {"type": "text"}})),
-            ("content_block_delta", json!({"index": 0, "delta": {"type": "text_delta", "text": "hi"}})),
+            (
+                "message_start",
+                json!({"message": {"id": "msg_1", "usage": {"input_tokens": 5}}}),
+            ),
+            (
+                "content_block_start",
+                json!({"index": 0, "content_block": {"type": "text"}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"index": 0, "delta": {"type": "text_delta", "text": "hi"}}),
+            ),
             ("content_block_stop", json!({"index": 0})),
-            ("content_block_start", json!({"index": 1, "content_block": {"type": "tool_use", "id": "tu_1", "name": "bash"}})),
-            ("content_block_delta", json!({"index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"command\":\"echo"}})),
-            ("content_block_delta", json!({"index": 1, "delta": {"type": "input_json_delta", "partial_json": " hi\"}"}})),
+            (
+                "content_block_start",
+                json!({"index": 1, "content_block": {"type": "tool_use", "id": "tu_1", "name": "bash"}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"command\":\"echo"}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"index": 1, "delta": {"type": "input_json_delta", "partial_json": " hi\"}"}}),
+            ),
             ("content_block_stop", json!({"index": 1})),
             ("message_delta", json!({"usage": {"output_tokens": 9}})),
             ("message_stop", json!({})),

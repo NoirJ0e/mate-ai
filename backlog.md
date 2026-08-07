@@ -26,7 +26,7 @@
   - anthropic 侧等价物（cache_control）未实现
 - [ ] Prompt caching（Anthropic cache_control，省最大头的重复 input）
   - 顺带验证：Anthropic 流式事件名假设（thinking_delta / signature_delta / input_json_delta）需实测
-- [ ] System prompt 工程（现在只有两句话）
+- [x] System prompt 工程：L0 kernel（内建，不可覆盖）+ L1 SOUL（~/.mate/SOUL.md 全局）+ L2 Project（pwd 的 AGENTS.md，缺省回退 CLAUDE.md）；三层正交（kernel=操作纪律 / SOUL=persona / project=仓库规范，互不覆盖），每层带来源文件头，渲染顺序 kernel→soul→project；若层间看似冲突，显式指出让用户裁决，不静默按顺序解决；每次请求重新读文件（微小，编辑即时生效）
 - [ ] 工具重试语义：is_error 之后模型自愈 vs harness 自动重试【工具定义】
 - [ ] 自举实验：让 Mate 给自己加一个新工具，记录成功率
 - [ ] Agent Memories：跨 session 持久记忆，触发/写入标准【Memories】
