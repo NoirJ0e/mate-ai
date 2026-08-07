@@ -12,7 +12,7 @@
 - [x] token 统计（turn 新增 / session 总计）
 - [x] `MATE_THINKING_EFFORT`（openai reasoning.effort / anthropic thinking budget）
 - [x] context persistent v3：`~/.mate/sessions/<uuid>/`（`session.json` 元数据 + `conversation.json` 消息，原子写），无 `current` 指针；恢复=取最新 updated_at 且 provider/model 匹配的会话
-- [x] 恢复语义：默认启动=新会话；`mate -c` 续接最近会话（无则提示并新建）；`/new` 开新会话
+- [x] 恢复语义：默认启动=新会话；`mate -c` 续接**当前目录**下最近会话（按 cwd+provider+model 过滤，无则提示并新建）；`/new` 开新会话
 - [x] Streaming（SSE）：OpenAI/deepseek 已验证（`output_text.delta` / `reasoning_text.delta` / `completed`），Anthropic 按文档实现未实测（事件名见代码注释）；`MATE_STREAM=0` 可关
 - [x] thinking 内容输出：reasoning/thinking 走 stderr 实时流式打印，最终答案走 stdout
 

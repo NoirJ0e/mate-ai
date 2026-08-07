@@ -200,9 +200,9 @@ fn load_dotenv() {
 //         conversation.json     # messages, provider-native format
 //         (future) memory.md, artifacts/, logs/, ...
 //
-// There is no "current" pointer: the active session is simply the one with the
-// newest `updated_at` that matches the running provider/model. A session is
-// resumed only if its provider/model match; otherwise a fresh one is created.
+// There is no "current" pointer: `mate -c` resumes the session with the
+// newest `updated_at` matching (cwd, provider, model) — sessions are scoped to
+// the directory they were created in. Anything else starts fresh.
 
 struct SessionFile {
     uuid: String,
@@ -252,13 +252,14 @@ impl SessionStore {
         self.session_dir(uuid).join("conversation.json")
     }
 
-    fn save(&self, provider: &str, model: &str, sf: &SessionFile) -> Result<()> {
+    fn save(&self, cwd: &str, provider: &str, model: &str, sf: &SessionFile) -> Result<()> {
         let dir = self.session_dir(&sf.uuid);
         std::fs::create_dir_all(&dir)?;
         write_json_atomic(
             &self.meta_path(&sf.uuid),
             &json!({
                 "uuid": sf.uuid,
+                "cwd": cwd,
                 "provider": provider,
                 "model": model,
                 "created_at": sf.created_at,
@@ -270,20 +271,21 @@ impl SessionStore {
         Ok(())
     }
 
-    fn create(&self, provider: &str, model: &str) -> Result<SessionFile> {
+    fn create(&self, cwd: &str, provider: &str, model: &str) -> Result<SessionFile> {
         let sf = SessionFile {
             uuid: Uuid::new_v4().to_string(),
             messages: Vec::new(),
             session_tokens: 0,
             created_at: unix_now(),
         };
-        self.save(provider, model, &sf)?;
+        self.save(cwd, provider, model, &sf)?;
         Ok(sf)
     }
 
-    /// Resume the most recently updated session matching provider/model;
-    /// None if no such session exists.
-    fn load(&self, provider: &str, model: &str) -> Result<Option<SessionFile>> {
+    /// Resume the most recently updated session matching (cwd, provider,
+    /// model); None if no such session exists. `mate -c` is scoped to the
+    /// current directory: moving to another dir starts fresh there.
+    fn load(&self, cwd: &str, provider: &str, model: &str) -> Result<Option<SessionFile>> {
         let Ok(entries) = std::fs::read_dir(self.sessions_dir()) else {
             return Ok(None);
         };
@@ -300,8 +302,11 @@ impl SessionStore {
             let Ok(meta) = serde_json::from_str::<Value>(&meta_text) else {
                 continue;
             };
-            if meta["provider"] != provider || meta["model"] != model {
-                continue; // different provider/model: not ours
+            if meta["provider"] != provider
+                || meta["model"] != model
+                || meta["cwd"].as_str() != Some(cwd)
+            {
+                continue; // different provider/model/cwd: not ours
             }
             let updated_at = meta["updated_at"].as_u64().unwrap_or(0);
             if best.as_ref().is_some_and(|(t, _)| updated_at <= *t) {
@@ -803,7 +808,7 @@ async fn main() -> Result<()> {
             }
             "-h" | "--help" => {
                 println!(
-                    "mate — personal agent\n\nusage: mate [-c] [-r] [-h]\n  -c, --continue   resume the most recent session\n  -r, --resume      resume picker (stretch goal, not implemented)\n  -h, --help        this help\n\n(default: start a fresh session; in-REPL: /new /tokens /help)"
+                    "mate — personal agent\n\nusage: mate [-c] [-r] [-h]\n  -c, --continue   resume the most recent session in the current directory\n  -r, --resume      resume picker (stretch goal, not implemented)\n  -h, --help        this help\n\n(default: start a fresh session; in-REPL: /new /tokens /help)"
                 );
                 return Ok(());
             }
@@ -844,11 +849,12 @@ async fn main() -> Result<()> {
 async fn run_session(backend: &Backend, rl: &mut DefaultEditor, resume: bool) -> Result<()> {
     let provider_str = backend.provider.as_str();
     let store = SessionStore::default();
+    let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
 
-    // `resume` (mate -c): pick up the most recently updated session matching
-    // this provider/model. Otherwise always start a fresh session.
+    // `resume` (mate -c): pick up the most recently updated session in THIS
+    // directory (matching provider/model). Otherwise always start fresh.
     let mut session = if resume {
-        match store.load(provider_str, &backend.model)? {
+        match store.load(&cwd, provider_str, &backend.model)? {
             Some(sf) => {
                 println!(
                     "[session] resumed {} — {} messages, {} tokens",
@@ -859,14 +865,14 @@ async fn run_session(backend: &Backend, rl: &mut DefaultEditor, resume: bool) ->
                 sf
             }
             None => {
-                eprintln!("[session] nothing to resume");
-                let sf = store.create(provider_str, &backend.model)?;
+                eprintln!("[session] nothing to resume here");
+                let sf = store.create(&cwd, provider_str, &backend.model)?;
                 println!("[session] new {}", sf.uuid);
                 sf
             }
         }
     } else {
-        let sf = store.create(provider_str, &backend.model)?;
+        let sf = store.create(&cwd, provider_str, &backend.model)?;
         println!("[session] new {}", sf.uuid);
         sf
     };
@@ -884,7 +890,7 @@ async fn run_session(backend: &Backend, rl: &mut DefaultEditor, resume: bool) ->
         if line.starts_with('/') {
             match line.trim() {
                 "/new" => {
-                    session = store.create(provider_str, &backend.model)?;
+                    session = store.create(&cwd, provider_str, &backend.model)?;
                     println!("[session] new {}", session.uuid);
                 }
                 "/tokens" => println!("[tokens] session {}", session.session_tokens),
@@ -973,7 +979,7 @@ async fn run_session(backend: &Backend, rl: &mut DefaultEditor, resume: bool) ->
         eprintln!("[tokens] turn +{turn_tokens} | session {}", session.session_tokens);
 
         // persist after each completed turn (crash-safe)
-        if let Err(e) = store.save(provider_str, &backend.model, &session) {
+        if let Err(e) = store.save(&cwd, provider_str, &backend.model, &session) {
             eprintln!("[session] save failed: {e:#}");
         }
     }
@@ -1129,29 +1135,32 @@ mod tests {
         let store = SessionStore { root: root.clone() };
 
         // create -> empty session dirs
-        let mut sf = store.create("openai", "m").unwrap();
+        let cwd = "/tmp/work";
+        let mut sf = store.create(cwd, "openai", "m").unwrap();
         assert!(store.session_dir(&sf.uuid).is_dir());
         assert_eq!(sf.messages.len(), 0);
 
         // save conversation + tokens, then reload
         sf.messages = vec![json!({"role": "user", "content": "hi"})];
         sf.session_tokens = 42;
-        store.save("openai", "m", &sf).unwrap();
+        store.save(cwd, "openai", "m", &sf).unwrap();
 
-        let loaded = store.load("openai", "m").unwrap().expect("resumed");
+        let loaded = store.load(cwd, "openai", "m").unwrap().expect("resumed");
         assert_eq!(loaded.uuid, sf.uuid);
         assert_eq!(loaded.session_tokens, 42);
         assert_eq!(loaded.messages.len(), 1);
 
         // provider/model mismatch -> None (start fresh)
-        assert!(store.load("anthropic", "m").unwrap().is_none());
-        assert!(store.load("openai", "other").unwrap().is_none());
+        assert!(store.load(cwd, "anthropic", "m").unwrap().is_none());
+        assert!(store.load(cwd, "openai", "other").unwrap().is_none());
+        // different cwd -> not resumed (dir-scoped)
+        assert!(store.load("/elsewhere", "openai", "m").unwrap().is_none());
 
         // newer session wins (most recent updated_at)
         std::thread::sleep(std::time::Duration::from_millis(5));
-        let newer = store.create("openai", "m").unwrap();
-        store.save("openai", "m", &newer).unwrap();
-        let resumed = store.load("openai", "m").unwrap().expect("resumed");
+        let newer = store.create(cwd, "openai", "m").unwrap();
+        store.save(cwd, "openai", "m", &newer).unwrap();
+        let resumed = store.load(cwd, "openai", "m").unwrap().expect("resumed");
         assert_eq!(resumed.uuid, newer.uuid);
 
         std::fs::remove_dir_all(&root).ok();
