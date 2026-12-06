@@ -48,6 +48,9 @@ pub struct Layer {
 pub struct SystemPrompt {
     pub soul: Option<Layer>,
     pub project: Option<Layer>,
+    /// Pre-rendered memory index (name + one-line summary per memory) —
+    /// bodies stay on disk and are read_file'd on demand.
+    pub memory: Option<String>,
 }
 
 impl SystemPrompt {
@@ -61,7 +64,12 @@ impl SystemPrompt {
     pub fn load_with_home(cwd: &Path, home: &Path) -> Self {
         let soul = read_layer(&home.join(".mate").join("SOUL.md"));
         let project = project_layer(cwd);
-        Self { soul, project }
+        let memory = crate::memory::render_index(home, cwd);
+        Self {
+            soul,
+            project,
+            memory,
+        }
     }
 
     /// Render the full prompt: kernel at top, then SOUL, then project.
@@ -80,6 +88,14 @@ impl SystemPrompt {
             out.push_str(&l.path.display().to_string());
             out.push_str("\n\n");
             out.push_str(l.content.trim());
+        }
+        if let Some(m) = &self.memory {
+            out.push_str("\n\n# Memory — auto-loaded index (~/.mate/memory)\n\n");
+            out.push_str(
+                "Each entry is `name (path): summary`. read_file the path when a memory \
+                 is relevant. Save new durable facts with the memory_write tool.\n\n",
+            );
+            out.push_str(m.trim());
         }
         out
     }

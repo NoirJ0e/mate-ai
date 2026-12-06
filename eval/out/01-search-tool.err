@@ -1,0 +1,4 @@
+The user wants me to use the search tool with mode=content to find where the Rust function `interrupted()` is defined in this repository. Let me do that.
+[tool] search {"mode":"content","query":"fn interrupted"}
+Found it. The function is defined in `./src/main.rs` at line 30. The other hit is just an eval output file. Let me report concisely.
+[tokens] turn +4188 | session 4188
